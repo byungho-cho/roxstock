@@ -28,7 +28,7 @@ type Query = {
     cursor?: string;
 };
 export async function liveQuoteRoutes(app: FastifyInstance) {
-    const live = new KisLiveService(), streams = new Set<() => void>(), alerts=new LivePriceAlerts(globalDb,live);
+    const live = new KisLiveService(undefined, diagnostic=>app.log.warn({liveQuote:diagnostic},'KIS live quote recovery')), streams = new Set<() => void>(), alerts=new LivePriceAlerts(globalDb,live);
     let stopScheduleCheck:(()=>Promise<void>)|undefined;
     app.addHook('onListen',async()=>{stopScheduleCheck=await startExchangeScheduleCheck(code=>app.log.warn({code},'거래시간 공지 확인 필요'));});
     app.addHook('onClose',async()=>{await stopScheduleCheck?.();});
