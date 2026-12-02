@@ -7,6 +7,8 @@ import { parseKisTrades, quoteDayPrices, quoteMarkets, quoteLimit, type QuoteMar
 import {freshQuote,physicalQuoteKeys,quoteSubscriptionPlan,selectTotalQuote,logicalTotalQuote,liveQuotePolicyVersion} from '@roxstock/shared/domain/live-quote-policy';
 const origin = 'https://openapi.koreainvestment.com:9443', jobName = 'kis-live-quotes';
 const wait = (ms: number) => new Promise(r => setTimeout(r, ms));
+const closeGraceMs = 15000, tradeSilenceMs = 120000;
+const safeErrors = new Set(['KIS_HTTP','KIS_AUTH','CLOSED','ACK_TIMEOUT','SUBSCRIBE_FAILED','CONNECT_TIMEOUT','CONNECT_FAILED','CONNECTION_STALE','NO_TRADES','CLOSING_TIMEOUT','SOCKET_ERROR','SOCKET_CLOSED','INVALID_TRADE_FRAME','INVALID_TRADE','INVALID_PRICE','INVALID_DATE','FUTURE_TRADE']);
 type Client = {
     market: QuoteMarket;
     symbols: string[];
@@ -39,6 +41,7 @@ export class KisLiveService {
     private rejected = new Set<string>();
     private socket?: WebSocket;
     private closingSocket?: WebSocket;
+    private closingSince = 0;
     private running = false;
     private stopped = false;
     private owner = randomUUID();
@@ -47,6 +50,13 @@ export class KisLiveService {
     private nextAttempt = 0;
     private attempts = 0;
     private lastMessage = 0;
+    private lastTrade = 0;
+    private acceptedTrades = 0;
+    private discardedTrades = 0;
+    private frameErrors = 0;
+    private reconnects = 0;
+    private lastError: string | null = null;
+    private reported = new Map<string,number>();
     private connectedAt = 0;
     private tradingOpen?:boolean;
     private timer?: ReturnType<typeof setInterval>;
@@ -61,7 +71,21 @@ export class KisLiveService {
     private restQueue: string[] = [];
     private restBusy = false;
     state = 'DISCONNECTED';
-    constructor(private enabled = process.env.KIS_LIVE_ENABLED !== 'false') { }
+    constructor(private enabled = process.env.KIS_LIVE_ENABLED !== 'false', private report: (diagnostic: ReturnType<KisLiveService['diagnostics']>) => void = () => {}) { }
+    diagnostics() {
+        return {connection:this.state,socketState:this.socket?.readyState??null,closingSocketState:this.closingSocket?.readyState??null,
+            active:this.subscribed.size,rejected:this.rejected.size,clients:this.clients.size,
+            connectedAt:this.connectedAt||null,lastFrameAt:this.lastMessage||null,lastTradeAt:this.lastTrade||null,
+            acceptedTrades:this.acceptedTrades,discardedTrades:this.discardedTrades,frameErrors:this.frameErrors,reconnects:this.reconnects,lastError:this.lastError};
+    }
+    private failure(error: unknown) {
+        const message=error instanceof Error?error.message:'';
+        const code=safeErrors.has(message)?message:'INTERNAL_ERROR';
+        this.lastError=code;
+        if(Date.now()-(this.reported.get(code)??-Infinity)<60000)return;
+        this.reported.set(code,Date.now());
+        try{this.report(this.diagnostics());}catch{/* Diagnostics cannot change connection recovery. */}
+    }
     watch(market: QuoteMarket, symbols: string[]) { const id = randomUUID(); this.clients.set(id, { market, symbols }); if (!this.timer) {
         this.timer = setInterval(() => void this.cycle(), 1000);
         this.timer.unref();
@@ -70,7 +94,7 @@ export class KisLiveService {
     private desired(now=new Date()) { return quoteSubscriptionPlan(this.logicalDesired(now),now).keys; }
     snapshot(market:QuoteMarket,symbols:string[],now=new Date()) {
         const isOpen=marketOpen(market,now),plan=quoteSubscriptionPlan(this.logicalDesired(now),now),allowed=new Set(plan.keys);
-        return {connection:this.state,marketOpen:isOpen,limit:quoteLimit,active:this.subscribed.size,policyVersion:liveQuotePolicyVersion,quotes:symbols.map(symbol=>{
+        return {connection:this.state,marketOpen:isOpen,limit:quoteLimit,active:this.subscribed.size,policyVersion:liveQuotePolicyVersion,diagnostics:this.diagnostics(),quotes:symbols.map(symbol=>{
             const logical=market+':'+symbol,raw=market==='TOTAL'?selectTotalQuote(symbol,this.quotes,now,this.connectedAt):this.quotes.get(logical),physical=raw?raw.market+':'+symbol:logical;
             const quote=raw&&market==='TOTAL'?logicalTotalQuote(raw):raw??null;
             const status=!/^\d{6}$/.test(symbol)?'MARKET_UNSUPPORTED':plan.denied.has(logical)||!physicalQuoteKeys(logical,now).every(k=>allowed.has(k))?'LIMIT_EXCEEDED':(market==='TOTAL'?physicalQuoteKeys(logical,now).every(k=>this.rejected.has(k)):this.rejected.has(logical))?'SUBSCRIPTION_REJECTED':!isOpen?'MARKET_CLOSED':raw?.halted?'TRADING_HALTED':this.state!=='CONNECTED'?this.state:!raw||raw.source!=='KIS'||!this.subscribed.has(physical)||!physicalQuoteKeys(logical,now).includes(physical)||raw.receivedAt<this.connectedAt?'WAITING_TRADE':+now-raw.receivedAt>30000?'NO_RECENT_TRADE':+now-Date.parse(raw.observedAt)>30000?'QUOTE_DELAYED':'LIVE';
@@ -101,6 +125,7 @@ export class KisLiveService {
         throw Error('KIS_HTTP'); return response.json() as Promise<any>; }
     private disconnect() { this.pending?.reject(); this.pending = undefined; const socket = this.socket; this.socket = undefined; this.subscribed.clear(); if (socket && socket.readyState < 3) {
         this.closingSocket = socket;
+        this.closingSince = Date.now();
         if (socket.readyState < 2)
             socket.close(1000);
     } }
@@ -115,7 +140,10 @@ export class KisLiveService {
     private async connect() {
         if (this.closingSocket && this.closingSocket.readyState !== 3) {
             this.state = 'RECONNECTING';
-            return false;
+            if(Date.now()-this.closingSince<closeGraceMs)return false;
+            // A lost close event must not retain the ownership lease without ever reconnecting.
+            // The old socket has already been closed and its callbacks are fenced by identity.
+            this.failure(Error('CLOSING_TIMEOUT'));
         }
         this.closingSocket = undefined;
         const appkey = process.env.KIS_APP_KEY, secretkey = process.env.KIS_APP_SECRET;
@@ -153,6 +181,7 @@ export class KisLiveService {
                 this.pending = undefined;
                 if (message.body?.rt_cd !== '0') {
                     this.rejected.add(p.key);
+                    this.failure(Error('SUBSCRIBE_FAILED'));
                     p.resolve();
                     return;
                 }
@@ -168,14 +197,17 @@ export class KisLiveService {
                 const replacesRestReference = previous?.observedAtKnown === false && freshQuote(quote, new Date(), this.connectedAt);
                 if (this.subscribed.has(key) && (!previous || replacesRestReference || quote.observedAt > previous.observedAt || quote.observedAt === previous.observedAt && (!quote.sequence || !previous.sequence || BigInt(quote.sequence) > BigInt(previous.sequence))))
                     {this.quotes.set(key, quote);
+                        this.lastTrade=Date.now();this.acceptedTrades++;
                         for(const listener of this.listeners)if(quote.market!=='TOTAL')listener(quote);
                         if(physicalQuoteKeys('TOTAL:'+quote.symbol,new Date()).includes(key)&&this.logicalDesired().includes('TOTAL:'+quote.symbol)&&!quoteSubscriptionPlan(this.logicalDesired(),new Date()).denied.has('TOTAL:'+quote.symbol)&&selectTotalQuote(quote.symbol,this.quotes,new Date(),this.connectedAt)===quote)
                             for(const listener of this.listeners)listener(logicalTotalQuote(quote));
-                    }
+                    } else this.discardedTrades++;
             }
         }
-        catch { /* Malformed/private frames never replace a valid quote. */ } });
+        catch(error) { this.frameErrors++;this.failure(error); /* No frame bodies or credentials are logged. */ } });
+        socket.addEventListener('error',()=>{if(this.socket!==socket)return;this.failure(Error('SOCKET_ERROR'));this.disconnect();this.state='RECONNECTING';this.nextAttempt=Date.now()+Math.min(60000,2000*2**Math.min(this.attempts++,5));});
         socket.addEventListener('close', () => { if (this.socket === socket) {
+            this.failure(Error('SOCKET_CLOSED'));
             this.state = 'RECONNECTING';
             this.disconnect();
             this.nextAttempt = Date.now() + Math.min(60000, 2000 * 2 ** Math.min(this.attempts++, 5));
@@ -183,6 +215,7 @@ export class KisLiveService {
         await new Promise<void>((resolve, reject) => { const timer = setTimeout(() => reject(Error('CONNECT_TIMEOUT')), 10000); socket.addEventListener('open', () => { clearTimeout(timer); resolve(); }, { once: true }); socket.addEventListener('error', () => { clearTimeout(timer); reject(Error('CONNECT_FAILED')); }, { once: true }); });
         this.connectedAt = this.lastMessage = Date.now();
         this.state = 'CONNECTED';
+        this.reconnects++;
         this.attempts = 0;
         this.rejected.clear();
         return true;
@@ -265,6 +298,10 @@ export class KisLiveService {
                 return;
             if (Date.now() - this.lastMessage > 90000)
                 throw Error('CONNECTION_STALE');
+            // Provider pings are not evidence of working trade subscriptions. Recover only
+            // when every active, open-market subscription has been silent for two minutes.
+            if(this.subscribed.size&&[...this.subscribed].some(key=>marketOpen(key.split(':')[0] as QuoteMarket))&&Date.now()-Math.max(this.connectedAt,this.lastTrade)>tradeSilenceMs)
+                throw Error('NO_TRADES');
             for (const key of [...this.subscribed])
                 if (!desired.includes(key)) {
                     await this.command(key, '2');
@@ -285,7 +322,8 @@ export class KisLiveService {
                     this.restAt.delete(key);
                 }
         }
-        catch {
+        catch(error) {
+            this.failure(error);
             this.disconnect();
             this.state = 'RECONNECTING';
             this.nextAttempt = Date.now() + Math.min(60000, 2000 * 2 ** Math.min(this.attempts++, 5));
